@@ -1,0 +1,31 @@
+# Compila los servidores VNC de TigerVNC y arma un bundle autocontenido.
+# El bundle trae su propio glibc y cargador: no depende de la distro destino.
+FROM docker.io/library/debian:13 AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake pkg-config curl ca-certificates gettext patchelf file \
+    zlib1g-dev libjpeg62-turbo-dev libpixman-1-dev libgnutls28-dev nettle-dev \
+    libgmp-dev libpam0g-dev uuid-dev \
+    libx11-dev libxext-dev libxtst-dev libxdamage-dev libxfixes-dev libxrandr-dev libxi-dev \
+    libglib2.0-dev libpipewire-0.3-dev libwayland-dev wayland-protocols libxkbcommon-dev \
+    pipewire-bin libpipewire-0.3-modules libspa-0.2-modules xkb-data
+
+ARG TIGERVNC_VERSION=1.16.2
+ARG TIGERVNC_SHA256=b107c0c8b8a962594281690366c24186e95c2ea4a169acbc0076aa62ed01f467
+RUN curl -fsSL -o /tmp/src.tar.gz \
+      "https://github.com/TigerVNC/tigervnc/archive/refs/tags/v${TIGERVNC_VERSION}.tar.gz" \
+ && echo "${TIGERVNC_SHA256}  /tmp/src.tar.gz" | sha256sum -c - \
+ && mkdir /src && tar -xzf /tmp/src.tar.gz -C /src --strip-components=1
+
+COPY tigervnc.patch /
+RUN patch -p1 -d /src < /tigervnc.patch
+
+RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      -DBUILD_VIEWER=OFF -DENABLE_NLS=OFF -DENABLE_H264=OFF \
+ && cmake --build /build -j"$(nproc)" --target w0vncserver x0vncserver vncpasswd
+
+COPY assemble.sh /assemble.sh
+RUN bash /assemble.sh /build /out
+
+FROM scratch
+COPY --from=build /out/ /

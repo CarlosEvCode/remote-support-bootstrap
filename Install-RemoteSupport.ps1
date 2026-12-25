@@ -2,11 +2,12 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-Prepara soporte remoto en Windows con una de tres rutas:
+Prepara soporte remoto en Windows con una de cuatro rutas:
 
   1) Cloudflare TCP + TightVNC directo (recomendado; sin requerir contrasena de Windows).
   2) ZeroTier + TightVNC directo (VPN administrada; requiere ZeroTier en ambos lados).
   3) Cloudflare + SSH + TightVNC local (respaldo; requiere contrasena local de Windows).
+  4) Red local + TightVNC directo (sin tuneles; ambos equipos en la misma red).
 
 .DESCRIPTION
 winget es la fuente normal. Si winget o la descarga del proveedor estan
@@ -14,7 +15,7 @@ bloqueados (por ejemplo por Fortinet), se usa el MSI exacto publicado en el
 Release del repositorio y se valida su SHA-256 antes de instalar.
 
 .PARAMETER Flow
-Omite el menu: ZeroTier, Cloudflare o CloudflareVnc.
+Omite el menu: Lan, ZeroTier, Cloudflare o CloudflareVnc.
 
 .PARAMETER NetworkId
 Red de ZeroTier a la que se une el equipo.
@@ -33,7 +34,7 @@ En el flujo Cloudflare no abre el tunel automaticamente; solo deja el lanzador l
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('CloudflareVnc', 'ZeroTier', 'Cloudflare')]
+    [ValidateSet('CloudflareVnc', 'ZeroTier', 'Cloudflare', 'Lan')]
     [string] $Flow,
 
     [ValidatePattern('^[a-fA-F0-9]{16}$')]
@@ -382,19 +383,35 @@ function Start-CloudflareTunnel([string] $StarterPath, [string] $SshUser) {
     return Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -PassThru
 }
 
+function Get-LanAddress {
+    # Solo adaptadores con puerta de enlace: descarta Hyper-V, WSL y VPN sin ruta.
+    Get-NetIPConfiguration -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } |
+        ForEach-Object { $_.IPv4Address.IPAddress }
+}
+
+function Enable-LanFirewallRule {
+    $name = 'RemoteSupportBootstrap-VNC-LAN'
+    Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+    New-NetFirewallRule -Name $name -DisplayName 'Remote Support VNC (red local)' -Direction Inbound `
+        -Action Allow -Protocol TCP -LocalPort 5900 -RemoteAddress LocalSubnet -Profile Any | Out-Null
+}
+
 if (-not $Flow) {
     Write-Host 'Elige una ruta de soporte:' -ForegroundColor Cyan
     Write-Host '  1. Cloudflare TCP + TightVNC (recomendado; directo, sin contrasena de Windows)'
     Write-Host '  2. ZeroTier + TightVNC directo (requiere ZeroTier en ambos equipos)'
     Write-Host '  3. Cloudflare + SSH + TightVNC (legado/respaldo; requiere contrasena de Windows)'
+    Write-Host '  4. Red local + TightVNC directo (misma red; sin tuneles)'
     do {
-        $choice = Read-Host 'Escribe 1, 2 o 3 (por defecto 1)'
+        $choice = Read-Host 'Escribe 1, 2, 3 o 4 (por defecto 1)'
         if ([string]::IsNullOrWhiteSpace($choice)) { $choice = '1' }
-    } until ($choice -in '1', '2', '3')
+    } until ($choice -in '1', '2', '3', '4')
     $Flow = switch ($choice) {
         '1' { 'CloudflareVnc' }
         '2' { 'ZeroTier' }
         '3' { 'Cloudflare' }
+        '4' { 'Lan' }
     }
 }
 
@@ -415,7 +432,20 @@ $vncAuthStatus = if ($DisableVncAuth) {
 $vncPortStatus = if ($vncReady) { 'TCP/5900 activo' } else { 'TCP/5900 aun no confirmado' }
 $vncStatus = "$vncAuthStatus. $vncPortStatus"
 
-if ($Flow -eq 'ZeroTier') {
+if ($Flow -eq 'Lan') {
+    Write-Step 'Permitiendo VNC desde la red local en el Firewall'
+    Enable-LanFirewallRule
+    $lanAddresses = @(Get-LanAddress)
+
+    Write-Host "`nLISTO (red local + TightVNC)." -ForegroundColor Green
+    Write-Host "TightVNC queda iniciado. $vncStatus" -ForegroundColor Cyan
+    if ($lanAddresses.Count -gt 0) {
+        Write-Host 'Desde otro equipo de la misma red:' -ForegroundColor Yellow
+        foreach ($address in $lanAddresses) { Write-Host "   vncviewer ${address}::5900" }
+    } else {
+        Write-Warning 'No se detecto una IP de red local. Revisa ipconfig y conecta el visor a esa IP, puerto 5900.'
+    }
+} elseif ($Flow -eq 'ZeroTier') {
     Write-Step 'Instalando ZeroTier'
     Install-RemotePackage 'ZeroTier.ZeroTierOne'
     Wait-ZeroTierService

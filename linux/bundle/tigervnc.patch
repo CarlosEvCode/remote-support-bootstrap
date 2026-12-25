@@ -1,0 +1,38 @@
+- Sin xdg-desktop-portal instalado, w0vncserver abortaba en vez de probar los
+  protocolos de wlroots.
+- Sin teclado fisico, moria con un puntero nulo al conectarse un cliente.
+
+--- a/unix/w0vncserver/portals/PortalDesktop.cxx	2026-12-25 17:12:01.572166531 -0500
++++ b/unix/w0vncserver/portals/PortalDesktop.cxx	2026-12-25 17:12:01.592224683 -0500
+@@ -146,5 +146,9 @@
+     "org.freedesktop.portal.ScreenCast",
+   };
+ 
+-  return PortalProxy::interfacesAvailable(interfaces);
++  try {
++    return PortalProxy::interfacesAvailable(interfaces);
++  } catch (std::exception&) {
++    return false;
++  }
+ }
+--- a/unix/w0vncserver/wayland/objects/VirtualKeyboard.cxx	2026-12-25 17:12:01.572433883 -0500
++++ b/unix/w0vncserver/wayland/objects/VirtualKeyboard.cxx	2026-12-25 17:12:01.592268382 -0500
+@@ -55,7 +55,7 @@
+   if (!keyboard)
+     throw std::runtime_error("Failed to create virtual keyboard");
+ 
+-  if (seat->getKeyboard()->hasKeymap())
++  if (seat->getKeyboard() && seat->getKeyboard()->hasKeymap())
+     setupKeyboard();
+   else
+     vlog.debug("Keyboard keymap is not set - keyboard will not work until it is set");
+@@ -136,7 +136,8 @@
+ 
+ bool VirtualKeyboard::keymapUpdated()
+ {
+-  return keyboardFd != seat->getKeyboard()->getFd();
++  return seat->getKeyboard() &&
++         keyboardFd != seat->getKeyboard()->getFd();
+ }
+ 
+ void VirtualKeyboard::setupKeyboard()

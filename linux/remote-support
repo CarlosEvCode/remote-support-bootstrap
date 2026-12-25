@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# Comparte por VNC la sesion grafica actual mientras este programa siga abierto.
+# Uso: remote-support [lan|cloudflare|zerotier] [opciones]   (--help para verlas)
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+ROOT=$(dirname "$SELF")
+ZT_NETWORK=c1644bfd5484e1f8
+MODE='' PORT='' BIND_IP='' PASSWORD=${REMOTE_SUPPORT_PASSWORD:-} COMPAT=0 ASK_AGAIN=0
+PIDS=()
+STATE=''
+
+say()  { printf '\033[36m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[33mAviso:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat <<'USAGE'
+Uso: remote-support [lan|cloudflare|zerotier] [opciones]
+
+  lan          Misma red local: conexion directa, sin tuneles
+  cloudflare   Otra red: tunel temporal *.trycloudflare.com
+  zerotier     Ambos equipos en la misma red ZeroTier
+
+Opciones:
+  --ip IP            IP local donde escuchar (lan y zerotier)
+  --port N           Puerto VNC (por defecto, el primero libre desde 5900)
+  --password CLAVE   De 6 a 8 caracteres; si se omite se genera una al azar.
+                     Tambien se puede dar en REMOTE_SUPPORT_PASSWORD
+  --network ID       Red ZeroTier
+  --compat           Admite visores sin TLS (la sesion viaja SIN cifrar)
+  --ask-again        KDE/GNOME: volver a pedir que pantalla compartir
+
+Para el tecnico:
+  remote-support conectar DESTINO   Abre el visor hacia una IP::PUERTO o hacia un
+                                    host *.trycloudflare.com (tunel incluido)
+
+Desinstalar: remote-support uninstall
+USAGE
+}
+
+# --- Parte root: abre el firewall solo mientras viva la sesion ---------------
+
+fw_rule() { # add|del zona-o-vacio ip subred puerto
+  local op=$1 zone=$2 ip=$3 net=$4 port=$5
+  if [[ -n $zone ]]; then
+    local rich="rule family=ipv4 source address=$net destination address=$ip port port=$port protocol=tcp accept"
+    if [[ $op == add ]]; then firewall-cmd -q --zone="$zone" --add-rich-rule="$rich"
+    else firewall-cmd -q --zone="$zone" --remove-rich-rule="$rich"; fi
+  elif [[ $op == add ]]; then
+    ufw allow proto tcp from "$net" to "$ip" port "$port" comment remote-support >/dev/null
+  else
+    ufw delete allow proto tcp from "$net" to "$ip" port "$port" >/dev/null
+  fi
+}
+
+fw_hold() { # pid dev ip subred puerto
+  local pid=$1 dev=$2 ip=$3 net=$4 port=$5 zone=''
+  [[ $pid =~ ^[0-9]+$ && $port =~ ^[0-9]+$ && $ip =~ ^[0-9.]+$ && $net =~ ^[0-9./]+$ ]] \
+    || die 'argumentos de firewall no validos'
+  if have firewall-cmd && firewall-cmd -q --state 2>/dev/null; then
+    zone=$(firewall-cmd --get-zone-of-interface="$dev" 2>/dev/null) || zone=$(firewall-cmd --get-default-zone)
+  elif have ufw && grep -q '^Status: active' <<<"$(LC_ALL=C ufw status)"; then
+    # Si el usuario ya tenia esa misma regla, no es nuestra: no la borramos luego.
+    if grep -q '^Skipping' <<<"$(LC_ALL=C ufw --dry-run allow proto tcp from "$net" to "$ip" port "$port" 2>&1)"; then
+      return 0
+    fi
+  else
+    return 0
+  fi
+  fw_rule add "$zone" "$ip" "$net" "$port"
+  export -f fw_rule
+  # Vigilante en otra sesion: quita la regla aunque cierren la terminal de golpe.
+  # shellcheck disable=SC2016
+  setsid bash -c 'pid=$1; shift; trap "" HUP INT
+    while kill -0 "$pid" 2>/dev/null; do sleep 1; done; fw_rule del "$@"' \
+    _ "$pid" "$zone" "$ip" "$net" "$port" </dev/null >/dev/null 2>&1 &
+}
+
+do_uninstall() {
+  [[ $ROOT == /opt/remote-support ]] || die "No parece una instalacion normal: $ROOT"
+  say 'Se eliminara /opt/remote-support y /usr/local/bin/remote-support'
+  sudo sh -c 'rm -f /usr/local/bin/remote-support; rm -rf /opt/remote-support'
+  say 'Desinstalado.'
+}
+
+# El dominio de un tunel nuevo tarda unos segundos en existir. Se consulta por
+# HTTPS porque preguntar antes de tiempo al DNS local deja el fallo en cache.
+wait_dns() { # host
+  local i
+  have curl || return 0
+  for ((i = 0; i < 20; i++)); do
+    grep -q '"Answer"' <<<"$(curl -s -m 3 -H 'accept: application/dns-json' \
+      "https://1.1.1.1/dns-query?name=$1&type=A" || true)" && return 0
+    sleep 1.5
+  done
+  return 1
+}
+
+# --- Lado del tecnico --------------------------------------------------------
+
+do_connect() { # ip::puerto | host.trycloudflare.com
+  local target=${1:-} cf pid i
+  [[ -n $target ]] || die 'Uso: remote-support conectar IP::PUERTO | HOST.trycloudflare.com'
+  have vncviewer || die 'Falta vncviewer: instala el paquete tigervnc (tigervnc-viewer en Debian/Ubuntu).'
+  target=${target#*://}; target=${target%/}
+  if [[ $target != *.trycloudflare.com ]]; then exec vncviewer "$target"; fi
+
+  cf=$(command -v cloudflared || true); [[ -n $cf ]] || cf=$ROOT/cloudflared
+  wait_dns "$target" || warn "$target aun no aparece en DNS; revisa que este bien escrito."
+  for ((i = 0; i < 20; i++)); do
+    getent hosts "$target" >/dev/null && break
+    ((i == 0)) && say 'Esperando a que tu DNS reconozca el tunel...'
+    sleep 2
+  done
+  for PORT in {5931..5950}; do port_busy "$PORT" || break; done
+  "$cf" access tcp --hostname "$target" --url "127.0.0.1:$PORT" & pid=$!
+  # shellcheck disable=SC2064
+  trap "kill $pid 2>/dev/null || true" EXIT
+  for ((i = 0; i < 50; i++)); do
+    port_busy "$PORT" && break
+    kill -0 "$pid" 2>/dev/null || die 'cloudflared no pudo abrir el proxy.'
+    sleep 0.1
+  done
+  vncviewer "127.0.0.1::$PORT"
+}
+
+# --- Red ---------------------------------------------------------------------
+
+lan_ifaces() { # imprime "dev ip" de interfaces fisicas, la de la ruta por defecto primero
+  local def
+  def=$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  ip -o -4 addr show scope global up | awk -v def="$def" '
+    $2 !~ /^(zt|docker|br-|veth|virbr|podman|cni|tailscale|wg|tun|tap|CloudflareWARP|proton|nordlynx)/ {
+      split($4,a,"/"); if ($2==def) first=first $2" "a[1]"\n"; else rest=rest $2" "a[1]"\n" }
+    END { printf "%s%s", first, rest }'
+}
+
+subnet_of() { # ip -> red/prefijo segun la mascara de la interfaz
+  ip -o -4 addr show | awk -v ip="$1" '{split($4,a,"/")} a[1]==ip {
+    split(ip,o,"."); n=a[2]; r=""
+    for(i=1;i<=4;i++){ b=n>=8?8:(n>0?n:0); n-=8; m=2^(8-b); r=r (i>1?".":"") int(o[i]/m)*m }
+    print r "/" a[2]; exit }'
+}
+
+dev_of_ip() { ip -o -4 addr show | awk -v ip="$1" '{split($4,a,"/")} a[1]==ip{print $2; exit}'; }
+
+port_busy() { [[ -n $(ss -Hltn "( sport = :$1 )") ]]; }
+
+pick_port() {
+  local p
+  if [[ -n $PORT ]]; then
+    port_busy "$PORT" && die "El puerto $PORT ya esta en uso."
+    return 0
+  fi
+  for p in {5900..5919}; do port_busy "$p" || { PORT=$p; return 0; }; done
+  die 'No hay puertos libres entre 5900 y 5919.'
+}
+
+open_firewall() { # ip
+  local dev net
+  systemctl is-active -q ufw 2>/dev/null || systemctl is-active -q firewalld 2>/dev/null || return 0
+  dev=$(dev_of_ip "$1"); net=$(subnet_of "$1")
+  [[ -n $net ]] || { warn 'No pude determinar la subred; revisa el firewall a mano.'; return 0; }
+  say "Abriendo $PORT/tcp solo para $net, mientras dure la sesion (sudo)"
+  sudo "$SELF" __fw-hold $$ "$dev" "$1" "$net" "$PORT" \
+    || warn 'No se pudo abrir el firewall; quiza no puedan conectarse.'
+}
+
+# --- ZeroTier ----------------------------------------------------------------
+
+zerotier_ip() {
+  ip -o -4 addr show | awk -v d="$1" '$2==d{split($4,a,"/"); print a[1]; exit}'
+}
+
+setup_zerotier() {
+  local line dev='' i
+  if ! have zerotier-cli; then
+    if have pacman; then
+      say 'Instalando ZeroTier (sudo)'
+      sudo pacman -S --needed zerotier-one || die 'pacman no pudo instalar zerotier-one. Actualiza el sistema (pacman -Syu) e intenta otra vez.'
+    else
+      die 'Falta ZeroTier. Instalalo desde https://www.zerotier.com/download/ y repite.'
+    fi
+  fi
+  sudo systemctl start zerotier-one
+  for ((i = 0; i < 15; i++)); do sudo zerotier-cli info >/dev/null 2>&1 && break; sleep 1; done
+  if ! grep -q " $ZT_NETWORK " <<<"$(sudo zerotier-cli listnetworks)"; then
+    sudo zerotier-cli join "$ZT_NETWORK" >/dev/null
+  fi
+  say "Node ID: $(sudo zerotier-cli info | awk '{print $3}')  (autorizalo en https://my.zerotier.com)"
+  for ((i = 0; i < 150; i++)); do
+    line=$(ip -o link show 2>/dev/null | awk -F': ' '$2 ~ /^zt/{print $2}')
+    for dev in $line; do
+      # El nombre de la interfaz no lleva el ID de red: se consulta al servicio.
+      if grep -qE " $ZT_NETWORK .* $dev " <<<"$(sudo -n zerotier-cli listnetworks 2>/dev/null)"; then
+        BIND_IP=$(zerotier_ip "$dev")
+        [[ -n $BIND_IP ]] && return 0
+      fi
+    done
+    ((i == 0)) && say 'Esperando la IP de ZeroTier (hasta 5 minutos)...'
+    sleep 2
+  done
+  die 'ZeroTier no asigno una IP. Autoriza el nodo y repite.'
+}
+
+# --- Sesion ------------------------------------------------------------------
+
+cleanup() {
+  trap - EXIT; trap '' INT TERM HUP
+  local pid
+  for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  [[ -n $STATE ]] && rm -rf "$STATE"
+  echo; say 'Sesion terminada: ya nadie puede conectarse.'
+}
+
+choose_mode() {
+  local answer
+  { exec 3</dev/tty; } 2>/dev/null || die 'Indica el modo: lan, cloudflare o zerotier.'
+  cat <<'MENU'
+Donde esta la persona que se va a conectar?
+  1. En esta misma red local (directo, sin tuneles)
+  2. En otra red, por Internet (Cloudflare, sin cuenta)
+  3. En la misma red ZeroTier
+MENU
+  while :; do
+    read -rp 'Escribe 1, 2 o 3 (por defecto 1): ' answer <&3 || exit 1
+    case ${answer:-1} in
+      1) MODE=lan; break ;; 2) MODE=cloudflare; break ;; 3) MODE=zerotier; break ;;
+    esac
+  done
+  exec 3<&-
+}
+
+tied() { # ejecuta algo que muere con este script, incluso si lo matan con -9
+  if have setpriv; then exec setpriv --pdeathsig TERM "$@"; else exec "$@"; fi
+}
+
+start_vnc() { # ip
+  local server security=TLSVnc args
+  ((COMPAT)) && security=TLSVnc,VncAuth
+  args=(-rfbport "$PORT" -PasswordFile "$STATE/passwd" -SecurityTypes "$security" -AlwaysShared)
+  if [[ $1 == 127.0.0.1 ]]; then args+=(-localhost); else args+=(-interface "$1"); fi
+
+  if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+    server=w0vncserver
+    # Recuerda la pantalla autorizada en KDE/GNOME para no preguntar cada vez.
+    if ((ASK_AGAIN)); then args+=(-RememberDisplayChoice Never); else args+=(-RememberDisplayChoice Always); fi
+  else
+    server=x0vncserver
+    args+=(-display "$DISPLAY")
+  fi
+  tied "$ROOT/vnc/bin/$server" "${args[@]}" >"$STATE/vnc.log" 2>&1 &
+  VNC_PID=$!; PIDS+=("$VNC_PID")
+
+  local i
+  for ((i = 0; i < 50; i++)); do
+    kill -0 "$VNC_PID" 2>/dev/null || break
+    port_busy "$PORT" && { sleep 0.5; kill -0 "$VNC_PID" 2>/dev/null && return 0; break; }
+    sleep 0.2
+  done
+  cat "$STATE/vnc.log" >&2
+  if grep -q 'No remote desktop implementation' "$STATE/vnc.log"; then
+    die 'Este escritorio no ofrece captura remota. En KDE/GNOME revisa que xdg-desktop-portal y PipeWire esten activos.'
+  fi
+  die "$server no arranco."
+}
+
+start_tunnel() {
+  local cf i
+  cf=$(command -v cloudflared || true); [[ -n $cf ]] || cf=$ROOT/cloudflared
+  # --config /dev/null: un config.yml propio del usuario impide los tuneles rapidos.
+  tied "$cf" tunnel --config /dev/null --no-autoupdate --protocol http2 \
+    --url "tcp://127.0.0.1:$PORT" >"$STATE/tunnel.log" 2>&1 &
+  TUNNEL_PID=$!; PIDS+=("$TUNNEL_PID")
+  say 'Abriendo el tunel de Cloudflare...'
+  for ((i = 0; i < 90; i++)); do
+    TUNNEL_HOST=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$STATE/tunnel.log" | grep -v '//api\.' | head -1 | cut -d/ -f3 || true)
+    [[ -n $TUNNEL_HOST ]] && grep -q 'Registered tunnel connection' "$STATE/tunnel.log" && {
+      wait_dns "$TUNNEL_HOST" || warn 'El dominio aun no aparece en DNS; puede tardar un poco.'
+      return 0
+    }
+    kill -0 "$TUNNEL_PID" 2>/dev/null || break
+    sleep 0.5
+  done
+  tail -n 15 "$STATE/tunnel.log" >&2
+  die 'Cloudflare no abrio el tunel. Revisa la conexion a Internet.'
+}
+
+main() {
+  case ${1:-} in
+    __fw-hold) shift; ((EUID == 0)) || die 'solo root'; fw_hold "$@"; return ;;
+    uninstall) do_uninstall; return ;;
+    conectar) shift; do_connect "$@"; return ;;
+    -h|--help) usage; return ;;
+  esac
+  while (($#)); do
+    case $1 in
+      lan|cloudflare|zerotier) MODE=$1 ;;
+      --ip|--port|--password|--network)
+        (($# > 1)) || die "Falta el valor de $1"
+        case $1 in --ip) BIND_IP=$2 ;; --port) PORT=$2 ;; --password) PASSWORD=$2 ;; --network) ZT_NETWORK=$2 ;; esac
+        shift ;;
+      --compat) COMPAT=1 ;;
+      --ask-again) ASK_AGAIN=1 ;;
+      -h|--help) usage; return ;;
+      *) die "Opcion desconocida: $1 (usa --help)" ;;
+    esac
+    shift
+  done
+
+  ((EUID != 0)) || die 'Ejecutalo con tu usuario normal, sin sudo: necesita tu sesion grafica.'
+  [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]] || die 'No hay sesion grafica. Ejecutalo desde una terminal del escritorio, no por SSH.'
+  [[ -z $PORT || ( $PORT =~ ^[0-9]{4,5}$ && $PORT -le 65535 ) ]] || die 'Puerto no valido.'
+  [[ $ZT_NETWORK =~ ^[0-9a-fA-F]{16}$ ]] || die 'ID de red ZeroTier no valido.'
+  ZT_NETWORK=${ZT_NETWORK,,}
+  # VNC solo usa los primeros 8 caracteres.
+  [[ -n $PASSWORD ]] || PASSWORD=$(od -An -N64 -tu1 /dev/urandom | tr -s ' \n' '\n' \
+    | awk 'BEGIN{c="abcdefghjkmnpqrstuvwxyz23456789"} $1!="" && $1<248 && n<8{printf "%s", substr(c,$1%31+1,1); n++}')
+  ((${#PASSWORD} >= 6 && ${#PASSWORD} <= 8)) || die 'La clave debe tener de 6 a 8 caracteres.'
+  [[ -n $MODE ]] || choose_mode
+
+  STATE=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/remote-support.XXXXXX")
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM HUP
+  printf '%s\n' "$PASSWORD" | "$ROOT/vnc/bin/vncpasswd" -f >"$STATE/passwd"
+
+  local target viewer
+  case $MODE in
+    lan)
+      [[ -n $BIND_IP ]] || BIND_IP=$(lan_ifaces | awk 'NR==1{print $2}')
+      [[ -n $BIND_IP ]] || die 'No encontre una IP de red local. Conectate a la red o usa --ip.' ;;
+    zerotier) [[ -n $BIND_IP ]] || setup_zerotier ;;
+    cloudflare) BIND_IP=127.0.0.1 ;;
+  esac
+  [[ -n $(dev_of_ip "$BIND_IP") ]] || die "Este equipo no tiene la IP $BIND_IP."
+  pick_port
+  start_vnc "$BIND_IP"
+
+  if [[ $MODE == cloudflare ]]; then
+    start_tunnel
+    target=$TUNNEL_HOST
+    viewer="cloudflared access tcp --hostname $target --url 127.0.0.1:5901
+     vncviewer 127.0.0.1::5901      (en otra terminal)"
+  else
+    open_firewall "$BIND_IP"
+    target=$BIND_IP::$PORT
+    viewer="vncviewer $target"
+  fi
+
+  # Que la pantalla no se apague a mitad del soporte.
+  if have systemd-inhibit; then
+    tied systemd-inhibit --what=idle:sleep --who=remote-support --why='Soporte remoto' \
+      sleep infinity >/dev/null 2>&1 & PIDS+=($!)
+  fi
+
+  cat <<INFO
+
+  LISTO. Pasa estos datos a quien te va a ayudar:
+
+     Direccion:  $target
+     Clave:      $PASSWORD
+
+  Esa persona ejecuta:
+     $viewer
+
+  En KDE y GNOME aparecera aqui un aviso para compartir la pantalla: aceptalo.
+  Para terminar pulsa Ctrl+C o cierra esta ventana.
+INFO
+  wait -n "$VNC_PID" ${TUNNEL_PID:+"$TUNNEL_PID"} || true
+  tail -n 5 "$STATE"/*.log >&2
+  die 'La sesion se cerro sola.'
+}
+
+main "$@"

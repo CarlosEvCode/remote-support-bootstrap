@@ -1,14 +1,15 @@
 # Remote Support Bootstrap
 
-Tres rutas de respaldo para Windows. **RustDesk sigue siendo la primera opción.**
+Soporte remoto por VNC para **Windows** y [**Linux**](#linux), en red local o a través de Internet. **RustDesk sigue siendo la primera opción.**
 
-## Rutas disponibles
+## Rutas disponibles en Windows
 
 | Ruta | Cómo llega el técnico | Cuándo usarla |
 | --- | --- | --- |
 | **Cloudflare TCP + TightVNC** (Opción 1) | Quick Tunnel temporal TCP directo a VNC (`tcp://localhost:5900`) | **Principal y recomendada:** No requiere abrir puertos, ni VPN, ni contraseñas de Windows (ideal para cuentas sin clave, PIN o Hello) |
 | **ZeroTier + TightVNC** (Opción 2) | IP administrada de ZeroTier, puerto `5900` | Segunda opción si ambos equipos tienen o pueden instalar ZeroTier |
 | **Cloudflare + SSH + TightVNC** (Opción 3) | Quick Tunnel temporal que publica SSH; reenvío SSH a VNC | Respaldo adicional cuando se requiere explícitamente túnel SSH (requiere contraseña de Windows) |
+| **Red local + TightVNC** (Opción 4) | IP local, puerto `5900` | Ambos equipos están en la misma red: directo, sin túneles (`-Flow Lan`) |
 
 Todas las rutas instalan **TightVNC** y usan **winget** como fuente principal. Si winget o la descarga del proveedor están bloqueados (por ejemplo por Fortinet), el script descarga el MSI exacto desde el Release [`bootstrap-assets-v2`](https://github.com/CarlosEvCode/remote-support-bootstrap/releases/tag/bootstrap-assets-v2) y valida su **SHA-256** antes de instalar.
 
@@ -124,3 +125,57 @@ El Release `bootstrap-assets-v2` contiene exactamente los instaladores de las ve
 - `cloudflared-2026.11.1-windows-amd64.msi`
 
 Los SHA-256 están fijados en `Install-RemoteSupport.ps1` y coinciden con los manifiestos oficiales de [winget-pkgs](https://github.com/microsoft/winget-pkgs).
+
+# Linux
+
+En el equipo que recibe el soporte, desde una terminal del escritorio y **con el usuario normal** (pedirá `sudo` solo para instalar y para el firewall):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CarlosEvCode/remote-support-bootstrap/main/linux/install.sh | bash
+```
+
+Pregunta dónde está el técnico y muestra la dirección y una clave aleatoria. Las siguientes veces basta con `remote-support`.
+
+| Modo | Cuándo | Qué se abre |
+| --- | --- | --- |
+| `remote-support lan` | Misma red local | VNC directo en la IP local, sin túneles |
+| `remote-support cloudflare` | Otra red | VNC solo en `127.0.0.1` + túnel temporal |
+| `remote-support zerotier` | Misma red ZeroTier | VNC en la IP de ZeroTier |
+
+El técnico se conecta con cualquiera de estos comandos:
+
+```bash
+remote-support conectar 192.168.1.50::5900
+remote-support conectar HOST.trycloudflare.com
+```
+
+Sin `remote-support` instalado, sirve `vncviewer IP::PUERTO` de TigerVNC.
+
+## Compatibilidad
+
+Se instala un paquete autocontenido en `/opt/remote-support` con TigerVNC, `cloudflared` y todas sus bibliotecas (incluida glibc), así que no depende de los paquetes de la distro. Solo x86_64.
+
+| Escritorio | Servidor | Notas |
+| --- | --- | --- |
+| Hyprland (Omarchy), Sway y otros wlroots | `w0vncserver` | Sin avisos; comparte un solo monitor |
+| KDE Plasma (CachyOS) y GNOME en Wayland | `w0vncserver` por el portal | El usuario acepta un aviso en pantalla; se recuerda para la próxima |
+| Cualquiera en X11 | `x0vncserver` | Sin avisos |
+
+## Seguridad
+
+- La sesión dura lo que dure el programa: `Ctrl+C` o cerrar la terminal corta el acceso. No queda ningún servicio instalado.
+- La clave es aleatoria en cada sesión y el tráfico va cifrado con TLS. El certificado es anónimo: protege de quien escucha la red, no de quien pueda suplantar al equipo. `--compat` admite visores sin TLS, sin cifrado.
+- Con `ufw` o `firewalld` activo, el puerto se abre solo para la subred local y la regla se quita al terminar.
+
+Desinstalar: `remote-support uninstall`.
+
+## Generar los binarios
+
+`linux/build.sh` compila TigerVNC en un contenedor (podman o docker), arma `linux/dist/remote-support-linux-x86_64.tar.gz` y fija su SHA-256 en `install.sh`. Ese archivo se sube al Release `linux-v1`:
+
+```bash
+./linux/build.sh
+gh release create linux-v1 linux/dist/remote-support-linux-x86_64.tar.gz --title 'Linux v1' --latest=false
+```
+
+Para probar sin publicar: `REMOTE_SUPPORT_URL="file://$PWD/linux/dist/remote-support-linux-x86_64.tar.gz" ./linux/install.sh`
